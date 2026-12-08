@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 echo "== пакеты =="
 pct exec "$CT" -- apt-get update
 pct exec "$CT" -- apt-get install -y --no-install-recommends \
-    python3-venv fonts-dejavu-core
+    python3-venv fonts-dejavu-core fonts-dejavu-extra
 
 echo "== файлы приложения =="
 pct exec "$CT" -- mkdir -p "$BASE/app"

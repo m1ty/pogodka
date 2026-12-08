@@ -183,3 +183,92 @@ def test_lazy_refresh_single_inflight_and_rate_limited(monkeypatch):
     res = asyncio.run(run())
     assert all(getattr(r, "status_code", None) == 503 for r in res)
     assert len(calls) == 1, calls
+
+
+# ---------------------------------------------------------------- ETag ⇔ PNG
+
+_VISIBLE_CHANGES = {
+    "humidity 79→84": lambda d: d["current"].__setitem__("humidity", 84),
+    "precip_prob 93→98": lambda d: d["daily"][0].__setitem__("precip_prob", 98),
+    "hourly temp +1°": lambda d: d["hourly"][3].__setitem__("temp", d["hourly"][3]["temp"] + 1),
+    "hourly prob 30→50": lambda d: d["hourly"][5].__setitem__("prob", 50),
+    "place": lambda d: d.__setitem__("place", "Ясенево"),
+    "wind 2→3": lambda d: d["current"].__setitem__("wind_ms", 3.0),
+}
+
+
+@pytest.mark.parametrize("name", list(_VISIBLE_CHANGES))
+def test_visible_change_changes_etag_and_png(name):
+    d = _data()
+    d2 = copy.deepcopy(d)
+    _VISIBLE_CHANGES[name](d2)
+    assert frame.render_frame(d2) != frame.render_frame(d)
+    assert frame.frame_etag(d2) != frame.frame_etag(d)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d["current"].__setitem__("humidity", 78),       # 78 и 79 → «80%»
+    lambda d: d["daily"][0].__setitem__("precip_prob", 94),   # 93 и 94 → «95%»
+    lambda d: d["hourly"][3].__setitem__("temp", d["hourly"][3]["temp"] + 0.1),
+    lambda d: d["hourly"][5].__setitem__("prob", 32),         # 30 и 32 → 30%
+    lambda d: d["current"].__setitem__("temp", d["current"]["temp"] + 0.1),
+])
+def test_same_etag_means_same_png(mutate):
+    """Обратная сторона инварианта: ETag не изменился ⇒ кадр байт-в-байт тот же,
+    то есть 304 никогда не оставляет на рамке устаревшее значение."""
+    d = _data()
+    d2 = copy.deepcopy(d)
+    mutate(d2)
+    assert frame.frame_etag(d2) == frame.frame_etag(d)
+    assert frame.render_frame(d2) == frame.render_frame(d)
+
+
+def test_frame_endpoint_200_304_200():
+    from fastapi.testclient import TestClient
+    client = TestClient(main.app)          # без with: lifespan не ходит в сеть
+    main._cache = _data()
+    try:
+        r1 = client.get("/api/frame.png")
+        assert r1.status_code == 200 and r1.content[:4] == b"\x89PNG"
+        etag = r1.headers["etag"]
+        r2 = client.get("/api/frame.png", headers={"If-None-Match": etag})
+        assert r2.status_code == 304
+        main._cache = copy.deepcopy(main._cache)
+        main._cache["current"]["humidity"] = 60
+        r3 = client.get("/api/frame.png", headers={"If-None-Match": etag})
+        assert r3.status_code == 200 and r3.headers["etag"] != etag
+        assert r3.content != r1.content
+    finally:
+        main._cache = None
+
+
+# ---------------------------------------------------------------- палитра и шапка
+
+@pytest.mark.parametrize("kw", [{}, {"hours": 3}])     # и с красной меткой «данные от»
+def test_png_strictly_six_colors(kw):
+    """Иначе esp32-photoframe не узнаёт готовый кадр и дизерит его."""
+    import io
+    from PIL import Image
+    d = _data(**kw)
+    d["current"]["code"] = 95                       # жёлтая молния + синие элементы
+    img = Image.open(io.BytesIO(frame.render_frame(d))).convert("RGB")
+    bad = [(n, c) for n, c in img.getcolors(1 << 24) if c not in frame.PALETTE]
+    assert not bad, bad[:10]
+
+
+def test_long_place_does_not_overlap_date(monkeypatch):
+    from PIL import ImageDraw
+    boxes = {}
+    real = ImageDraw.ImageDraw.text
+
+    def spy(self, xy, text, *a, **k):
+        if xy[1] in (12, 26, 52) and xy[0] < 100 or xy == (frame.W - frame.MARGIN - 4, 26):
+            boxes.setdefault("place" if xy[0] < 100 else "date",
+                             self.textbbox(xy, text, font=k.get("font"), anchor=k.get("anchor")))
+        return real(self, xy, text, *a, **k)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
+    d = _data(hours=3)
+    d["place"] = "Санкт-Петербург, Васильевский остров, 5-я линия"
+    frame.render_frame(d)
+    assert boxes["place"][2] < boxes["date"][0], boxes

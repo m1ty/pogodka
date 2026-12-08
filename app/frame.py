@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from weather import FRAME_LANG, describe
 
 W, H = 800, 480
-RENDER_VERSION = 6   # менять при правках макета — форсирует перерисовку рамки
+RENDER_VERSION = 7   # менять при правках макета — форсирует перерисовку рамки
 MARGIN = 18          # общий внешний отступ карточки
 
 # данные старше этого — сеть/Open-Meteo недоступны: помечаем кадр
@@ -30,8 +30,11 @@ WHITE = (255, 255, 255)
 BLACK = (0, 0, 0)
 RED = (255, 0, 0)
 YELLOW = (255, 255, 0)
-GREEN = (0, 160, 70)
-BLUE = (0, 70, 200)
+# Ровно «теоретическая» палитра esp32-photoframe: только PNG из этих цветов
+# прошивка принимает как готовый и выводит 1:1, иначе — полный дизеринг.
+GREEN = (0, 255, 0)
+BLUE = (0, 0, 255)
+PALETTE = frozenset({WHITE, BLACK, RED, YELLOW, GREEN, BLUE})
 
 _FONTS = {
     True: [   # bold
@@ -415,40 +418,109 @@ def _draw_chart(d: ImageDraw.ImageDraw, hourly: list[dict],
               fill=BLACK, outline=WHITE, width=2)
 
     # подписи экстремумов: макс над точкой, мин под точкой; у краёв диапазона
-    # переворачиваем, чтобы не налезать на подписи часов и строку метрик
+    # переворачиваем, чтобы не налезать на подписи часов и строку метрик.
+    # Кривая — по квантованным temp, число в подписи — по исходному (label).
     imax, imin = temps.index(tmax), temps.index(tmin)
     marks = [(imax, True)]
-    if _rnd(tmin) != _rnd(tmax):            # ровные сутки: одна подпись, а не две одинаковые
+    if hourly[imin]["label"] != hourly[imax]["label"]:   # ровные сутки: одна подпись
         marks.append((imin, False))
     for idx, prefer_above in marks:
         x, y = pts[idx]
         x = min(max(x, x0 + 22), x1 - 22)
         above = prefer_above if (y0 + 22 < y < y1 - 26) else y > y1 - 26
-        _label_bg(d, x, y + (-11 if above else 11), _fmt_temp(temps[idx]),
-                  _font(18), _temp_color(temps[idx]), anchor="mb" if above else "ma")
+        t = hourly[idx]["label"]
+        _label_bg(d, x, y + (-11 if above else 11), _fmt_temp(t),
+                  _font(18), _temp_color(t), anchor="mb" if above else "ma")
 
 
 # ---------------------------------------------------------------- кадр
+# Одна модель для рендера и ETag: _view() квантует данные ровно так, как они
+# попадают на экран, _render() рисует только из неё, ETag — хэш той же модели.
+# Поэтому «PNG изменился ⇒ ETag изменился» выполняется по построению, а
+# мелкие колебания (0.1°, 1% влажности) не будят рамку, потому что их не видно.
 
 def _is_stale(upd: datetime) -> bool:
     """Обновления давно не проходят — кадр показывает старый прогноз."""
     return datetime.now(upd.tzinfo) - upd > STALE_AFTER
 
 
-def render_frame(data: dict) -> bytes:
-    img = Image.new("RGB", (W, H), WHITE)
-    d = ImageDraw.Draw(img)
+def _q(v: float, step: int) -> int:
+    """Округление к ближайшему кратному step (половина — вверх)."""
+    return _rnd(v / step) * step
+
+
+def _view(data: dict) -> dict:
+    """Всё, что видно на кадре, уже в том виде, в каком будет напечатано."""
     cur, daily = data["current"], data["daily"]
     upd = datetime.fromisoformat(data["updated"])
+    today = upd.date()
 
-    # ── шапка ──
-    d.text((MARGIN + 4, 12), data["place"], font=_font(36), fill=BLACK)
-    date_s = L["date"].format(wd=WEEKDAYS[upd.weekday()], day=upd.day,
-                              month=L["months"][upd.month - 1])
-    d.text((W - MARGIN - 4, 26), date_s, font=_font(24, False), fill=BLACK, anchor="ra")
-    if _is_stale(upd):                      # иначе вчерашний прогноз выглядит текущим
-        d.text((W - MARGIN - 4, 52), L["stale"].format(upd.strftime("%d.%m %H:%M")),
-               font=_font(14), fill=RED, anchor="ra")
+    cards = []
+    for day in daily[:4]:
+        dt = datetime.fromisoformat(day["date"]).date()
+        is_today = dt == today
+        cards.append({
+            "label": (L["today"] if is_today else
+                      L["tomorrow"] if (dt - today).days == 1 else WEEKDAYS[dt.weekday()]),
+            "is_today": is_today,
+            "code": day["code"],
+            "tmax": _rnd(day["tmax"]), "tmin": _rnd(day["tmin"]),
+            "precip_prob": _q(day["precip_prob"] or 0, 5),
+            "precip_mm": round(day["precip_mm"] or 0, 1),
+        })
+
+    return {
+        "place": data["place"],
+        "date": L["date"].format(wd=WEEKDAYS[upd.weekday()], day=upd.day,
+                                 month=L["months"][upd.month - 1]),
+        "stale": (L["stale"].format(upd.strftime("%d.%m %H:%M"))
+                  if _is_stale(upd) else None),
+        "current": {
+            "temp": _rnd(cur["temp"]), "feels": _rnd(cur["feels"]),
+            "code": cur["code"], "is_day": cur["is_day"],
+            "wind_ms": _rnd(cur["wind_ms"]), "wind_dir": cur["wind_dir"],
+            "humidity": _q(cur["humidity"], 5),
+            "pressure_mmhg": cur["pressure_mmhg"],
+        },
+        "cards": cards,
+        "sunrise": datetime.fromisoformat(daily[0]["sunrise"]).strftime("%H:%M"),
+        "sunset": datetime.fromisoformat(daily[0]["sunset"]).strftime("%H:%M"),
+        "hourly": [{"time": h["time"],
+                    "temp": _rnd(h["temp"] * 2) / 2,    # кривая — шаг 0.5°
+                    "prob": _q(h["prob"], 10),          # столбики — шаг 10%
+                    "label": _rnd(h["temp"])}           # число в подписи экстремума
+                   for h in (data.get("hourly") or [])],
+    }
+
+
+def _fit_text(d: ImageDraw.ImageDraw, text: str, max_w: float, size: int,
+              bold=True, min_size=20):
+    """Как _fit_font, но если и min_size не влезает — обрезает с «…»."""
+    f = _fit_font(d, text, max_w, size, bold, min_size)
+    if d.textlength(text, font=f) > max_w:
+        while text and d.textlength(text + "…", font=f) > max_w:
+            text = text[:-1]
+        text = text.rstrip() + "…"
+    return text, f
+
+
+def _render(v: dict) -> bytes:
+    img = Image.new("RGB", (W, H), WHITE)
+    d = ImageDraw.Draw(img)
+    d.fontmode = "1"          # текст без сглаживания: в кадре только цвета палитры
+    cur = v["current"]
+
+    # ── шапка: название места занимает всё, что левее даты и метки устаревания ──
+    f_date, f_stale = _font(24, False), _font(14)
+    right_w = d.textlength(v["date"], font=f_date)
+    if v["stale"]:                          # иначе вчерашний прогноз выглядит текущим
+        right_w = max(right_w, d.textlength(v["stale"], font=f_stale))
+    place_x = MARGIN + 4
+    place, f_place = _fit_text(d, v["place"], W - MARGIN - 4 - right_w - 16 - place_x, 36)
+    d.text((place_x, 12), place, font=f_place, fill=BLACK)
+    d.text((W - MARGIN - 4, 26), v["date"], font=f_date, fill=BLACK, anchor="ra")
+    if v["stale"]:
+        d.text((W - MARGIN - 4, 52), v["stale"], font=f_stale, fill=RED, anchor="ra")
 
     # ── ряд: панель «сейчас» + карточки прогноза ──
     row_y0, row_y1 = 70, 286
@@ -458,48 +530,29 @@ def render_frame(data: dict) -> bytes:
     fx0, fx1 = hero_x1 + 12, W - MARGIN
     gap = 8
     cw = (fx1 - fx0 - gap * 3) / 4
-    today = upd.date()
-    for i, day in enumerate(daily[:4]):
+    for i, card in enumerate(v["cards"]):
         cardx0 = fx0 + i * (cw + gap)
-        dt = datetime.fromisoformat(day["date"]).date()
-        is_today = dt == today
-        label = (L["today"] if is_today else
-                 L["tomorrow"] if (dt - today).days == 1 else WEEKDAYS[dt.weekday()])
-        _forecast_card(d, day, (cardx0, row_y0, cardx0 + cw, row_y1), label, is_today)
+        _forecast_card(d, card, (cardx0, row_y0, cardx0 + cw, row_y1),
+                       card["label"], card["is_today"])
 
     # ── панель метрик ──
-    sr = datetime.fromisoformat(daily[0]["sunrise"]).strftime("%H:%M")
-    ss = datetime.fromisoformat(daily[0]["sunset"]).strftime("%H:%M")
-    _metrics(d, cur, sr, ss, (MARGIN, 298, W - MARGIN, 346))
+    _metrics(d, cur, v["sunrise"], v["sunset"], (MARGIN, 298, W - MARGIN, 346))
 
     # ── низ: почасовой график ──
-    _draw_chart(d, data.get("hourly") or [], 44, W - 44, 372, 442)
+    _draw_chart(d, v["hourly"], 44, W - 44, 372, 442)
 
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
 
 
+def render_frame(data: dict) -> bytes:
+    return _render(_view(data))
+
+
 def frame_etag(data: dict) -> str:
-    """Хэш содержимого с округлением — рамка перерисовывается только
-    при заметных изменениях, а не из-за каждой десятой градуса."""
-    cur, daily = data["current"], data["daily"]
-    upd = datetime.fromisoformat(data["updated"])
-    hourly = data.get("hourly") or []
-    # всё, что напечатано на карточке: иначе рамка получит 304 и останется
-    # со старой датой, восходом, направлением ветра или суммой осадков
-    key = json.dumps([
-        RENDER_VERSION, FRAME_LANG,
-        upd.date().isoformat(), _is_stale(upd),
-        _rnd(cur["temp"]), _rnd(cur["feels"]), cur["code"], cur["is_day"],
-        round(cur["wind_ms"]), cur["wind_dir"],
-        round(cur["humidity"] / 5), cur["pressure_mmhg"],
-        daily[0]["sunrise"], daily[0]["sunset"],
-        [(dd["code"], _rnd(dd["tmax"]), _rnd(dd["tmin"]),
-          round((dd["precip_prob"] or 0) / 5), round(dd["precip_mm"] or 0, 1))
-         for dd in daily[:4]],
-        hourly[0]["time"] if hourly else None,      # сдвиг оси часов и полуночи
-        [round(h["temp"] * 2) / 2 for h in hourly],
-        [round(h["prob"] / 10) for h in hourly],
-    ])
+    """Хэш той же модели, из которой рисуется кадр (см. _view): рамка
+    перерисовывается ровно тогда, когда меняется картинка."""
+    key = json.dumps([RENDER_VERSION, FRAME_LANG, _view(data)],
+                     sort_keys=True, ensure_ascii=False)
     return '"' + hashlib.sha256(key.encode()).hexdigest()[:20] + '"'
